@@ -8,6 +8,7 @@
  */
 
 import type { Claim } from '@opendj/auth';
+import type { LyricsLine } from '@opendj/lyrics';
 import type { ProviderQuotaGroup } from '../providers/streaming/ProviderCooldowns.js';
 
 export interface UserRecord {
@@ -310,6 +311,15 @@ export interface QueueSkipVoteRepository {
   hasVoted(input: { queueItemId: string; guestId: string }): Promise<boolean>;
 }
 
+/**
+ * Structured lyrics stored alongside the LRC text, for detail LRC can't carry
+ * (per-word timings). Versioned so the shape can evolve.
+ */
+export interface LyricsCachePayload {
+  v: 1;
+  lines: LyricsLine[];
+}
+
 export interface LyricsCacheRecord {
   id: string;
   source: string;
@@ -326,6 +336,7 @@ export interface LyricsCacheRecord {
   syncedLrc: string | null;
   plainLyrics: string | null;
   attribution: string | null;
+  normalizedPayload: LyricsCachePayload | null;
   lookupKeyHash: string;
   createdAt: Date;
   updatedAt: Date;
@@ -352,6 +363,7 @@ export interface LyricsCacheRepository {
     syncedLrc?: string | null;
     plainLyrics?: string | null;
     attribution?: string | null;
+    normalizedPayload?: LyricsCachePayload | null;
     lookupKeyHash: string;
   }): Promise<LyricsCacheRecord>;
   /** Bump `last_used_at` to track usage for cache eviction. */

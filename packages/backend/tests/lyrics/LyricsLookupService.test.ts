@@ -140,6 +140,45 @@ describe('LyricsLookupService.lookup — cache hit', () => {
   });
 });
 
+const WORD_DOC: LyricsDocument = {
+  ...SAMPLE_DOC,
+  id: 'lrcmux:kugou',
+  source: 'lrcmux',
+  lines: [
+    {
+      id: 'line-0',
+      text: 'hello there',
+      startsAtMs: 1000,
+      endsAtMs: 2000,
+      words: [
+        { text: 'hello', startsAtMs: 1000, endsAtMs: 1500 },
+        { text: 'there', startsAtMs: 1500, endsAtMs: 2000 },
+      ],
+    },
+  ],
+  rawLrc: '[00:01.00]hello there',
+};
+
+describe('LyricsLookupService.lookup — word timings', () => {
+  it('persists word timings and hydrates them on a cache hit', async () => {
+    const provider = fakeProvider({ getBestMatch: async () => WORD_DOC });
+    const { service, cache } = setup(provider);
+    await service.lookup({ trackName: 'Hello', artistName: 'World' });
+    const row = [...cache.rows.values()][0]!;
+    expect(row.normalizedPayload).toEqual({ v: 1, lines: WORD_DOC.lines });
+    const hit = await service.lookup({ trackName: 'Hello', artistName: 'World' });
+    expect(provider.getBestMatch).toHaveBeenCalledTimes(1);
+    expect(hit?.lines[0]?.words).toEqual(WORD_DOC.lines[0]!.words);
+  });
+
+  it('stores no payload for line-level documents', async () => {
+    const provider = fakeProvider({ getBestMatch: async () => SAMPLE_DOC });
+    const { service, cache } = setup(provider);
+    await service.lookup({ trackName: 'Hello', artistName: 'World' });
+    expect([...cache.rows.values()][0]!.normalizedPayload).toBeNull();
+  });
+});
+
 describe('LyricsLookupService.lookup — negative-cache TTL', () => {
   it('re-fetches a negative row older than the TTL', async () => {
     const provider = fakeProvider({ getBestMatch: async () => null });

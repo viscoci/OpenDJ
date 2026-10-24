@@ -22,6 +22,7 @@ import {
   type LyricsProvider,
 } from '@opendj/lyrics';
 import type {
+  LyricsCachePayload,
   LyricsCacheRecord,
   LyricsCacheRepository,
   LyricsFeedbackRecord,
@@ -141,6 +142,7 @@ export class LyricsLookupService {
       ...(document?.rawLrc !== undefined && { syncedLrc: document.rawLrc }),
       ...(document?.plainText !== undefined && { plainLyrics: document.plainText }),
       ...(document?.attribution !== undefined && { attribution: document.attribution }),
+      normalizedPayload: wordPayload(document),
       lookupKeyHash,
     });
     await this.deps.cache.recordHit(stored.id, this.now());
@@ -206,11 +208,22 @@ function cacheRowToDocument(row: LyricsCacheRecord): LyricsDocument {
     durationMs: row.durationMs,
     isSynced: row.isSynced,
     isInstrumental: row.isInstrumental,
-    lines: hasSyncedLrc ? parseLrc(row.syncedLrc!) : [],
+    lines:
+      row.normalizedPayload?.v === 1
+        ? row.normalizedPayload.lines
+        : hasSyncedLrc
+          ? parseLrc(row.syncedLrc!)
+          : [],
     ...(row.syncedLrc !== null && { rawLrc: row.syncedLrc }),
     ...(row.plainLyrics !== null && { plainText: row.plainLyrics }),
     ...(row.attribution !== null && { attribution: row.attribution }),
     matchConfidence: row.matchConfidence,
   };
   return document;
+}
+
+/** Structured lines for the cache, only when they carry word timings LRC can't hold. */
+function wordPayload(document: LyricsDocument | null): LyricsCachePayload | null {
+  if (!document || !document.lines.some((line) => (line.words?.length ?? 0) > 0)) return null;
+  return { v: 1, lines: document.lines };
 }

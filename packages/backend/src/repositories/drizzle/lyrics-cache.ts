@@ -1,7 +1,7 @@
 import type { Database } from '@opendj/db';
 import { schema } from '@opendj/db';
 import { and, eq, sql } from 'drizzle-orm';
-import type { LyricsCacheRecord, LyricsCacheRepository } from '../types.js';
+import type { LyricsCachePayload, LyricsCacheRecord, LyricsCacheRepository } from '../types.js';
 
 function mapCache(row: typeof schema.lyricsCache.$inferSelect): LyricsCacheRecord {
   return {
@@ -20,6 +20,7 @@ function mapCache(row: typeof schema.lyricsCache.$inferSelect): LyricsCacheRecor
     syncedLrc: row.syncedLrc,
     plainLyrics: row.plainLyrics,
     attribution: row.attribution,
+    normalizedPayload: (row.normalizedPayload as LyricsCachePayload | null) ?? null,
     lookupKeyHash: row.lookupKeyHash,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -64,6 +65,7 @@ export class DrizzleLyricsCacheRepository implements LyricsCacheRepository {
     syncedLrc?: string | null;
     plainLyrics?: string | null;
     attribution?: string | null;
+    normalizedPayload?: LyricsCachePayload | null;
     lookupKeyHash: string;
   }): Promise<LyricsCacheRecord> {
     const rows = await this.db
@@ -83,6 +85,7 @@ export class DrizzleLyricsCacheRepository implements LyricsCacheRepository {
         syncedLrc: input.syncedLrc ?? null,
         plainLyrics: input.plainLyrics ?? null,
         attribution: input.attribution ?? null,
+        normalizedPayload: input.normalizedPayload ?? null,
         lookupKeyHash: input.lookupKeyHash,
       })
       .onConflictDoUpdate({
@@ -101,6 +104,7 @@ export class DrizzleLyricsCacheRepository implements LyricsCacheRepository {
           syncedLrc: input.syncedLrc ?? null,
           plainLyrics: input.plainLyrics ?? null,
           attribution: input.attribution ?? null,
+          normalizedPayload: input.normalizedPayload ?? null,
           updatedAt: sql`now()`,
         },
       })
