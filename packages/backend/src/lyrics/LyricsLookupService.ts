@@ -7,7 +7,10 @@
  * Negative lookups are stored as cache rows with `is_synced=false`,
  * `synced_lrc=null`, `plain_lyrics=null` — the `findBySourceAndKey` hit lets
  * us skip a fetch on subsequent lookups for known-misses, with `last_used_at`
- * tracking how recently they're being checked.
+ * tracking how recently they're being checked. Negative rows expire after
+ * `negativeTtlMs` (sources gain lyrics over time). Only a provider's
+ * definitive `null` is negative-cached; a thrown (transient) failure caches
+ * nothing, so the next lookup retries.
  */
 
 import {
@@ -42,19 +45,26 @@ async function sha256Hex(value: string): Promise<string> {
   return bytesToHex(new Uint8Array(digest));
 }
 
+/** How long a "no lyrics" answer is trusted before the provider is asked again. */
+export const DEFAULT_LYRICS_NEGATIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
 export interface LyricsLookupServiceDeps {
   /** Primary provider tried first (defaults to `lrclib`). */
   provider: LyricsProvider;
   cache: LyricsCacheRepository;
   feedback: LyricsFeedbackRepository;
   nowEpochMs?: () => number;
+  /** Expiry for negative cache rows. Defaults to `DEFAULT_LYRICS_NEGATIVE_TTL_MS`. */
+  negativeTtlMs?: number;
 }
 
 export class LyricsLookupService {
   private readonly now: () => number;
+  private readonly negativeTtlMs: number;
 
   constructor(private readonly deps: LyricsLookupServiceDeps) {
     this.now = deps.nowEpochMs ?? Date.now;
+    this.negativeTtlMs = deps.negativeTtlMs ?? DEFAULT_LYRICS_NEGATIVE_TTL_MS;
   }
 
   /**
@@ -79,14 +89,20 @@ export class LyricsLookupService {
       this.deps.provider.providerId,
       lookupKeyHash,
     );
-    if (cached) {
+    const isNegative = (row: LyricsCacheRecord): boolean =>
+      !(row.syncedLrc !== null && row.syncedLrc.length > 0) &&
+      !(row.plainLyrics !== null && row.plainLyrics.length > 0);
+    const expired =
+      cached !== null &&
+      cached.suppressedAt === null &&
+      isNegative(cached) &&
+      this.now() - cached.updatedAt.getTime() > this.negativeTtlMs;
+    if (cached && !expired) {
       await this.deps.cache.recordHit(cached.id, this.now());
       if (cached.suppressedAt !== null) {
         return null;
       }
-      const hasSyncedLrc = cached.syncedLrc !== null && cached.syncedLrc.length > 0;
-      const hasPlainLyrics = cached.plainLyrics !== null && cached.plainLyrics.length > 0;
-      if (!hasSyncedLrc && !hasPlainLyrics) {
+      if (isNegative(cached)) {
         // No-match sentinel row (negative cache): nothing to hydrate.
         return null;
       }
@@ -128,7 +144,8 @@ export class LyricsLookupService {
       lookupKeyHash,
     });
     await this.deps.cache.recordHit(stored.id, this.now());
-    return document;
+    // Feedback references cache rows: hand out the row id, not the provider's.
+    return document ? { ...document, id: stored.id } : null;
   }
 
   /**
