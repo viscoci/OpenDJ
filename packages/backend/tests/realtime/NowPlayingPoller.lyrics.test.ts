@@ -100,42 +100,57 @@ interface FakeLyricsLookupCall {
   artistName: string;
   durationMs?: number | null;
   providerTrackUri?: string;
+  isrc?: string | null;
 }
 
 interface FakeLyricsLookup {
-  lookup(input: FakeLyricsLookupCall): Promise<LyricsDocument | null>;
+  lookupProgressive(
+    input: FakeLyricsLookupCall,
+    emit: (doc: LyricsDocument | null) => Promise<void>,
+  ): Promise<void>;
   calls: FakeLyricsLookupCall[];
-  /** Resolve the pending lookup previously issued for `providerTrackUri`. */
+  /** Emit one (possibly upgraded) document for `providerTrackUri`; the lookup stays open. */
+  emit(providerTrackUri: string, doc: LyricsDocument | null): Promise<void>;
+  /** Emit a document and finish the lookup for `providerTrackUri`. */
   resolve(providerTrackUri: string, doc: LyricsDocument | null): void;
-  /** Reject the pending lookup previously issued for `providerTrackUri`. */
+  /** Fail the lookup for `providerTrackUri` without emitting. */
   reject(providerTrackUri: string, err: unknown): void;
 }
 
 /**
  * Controllable fake for `NowPlayingPollerDeps.lyricsLookup`. Each call to
- * `lookup()` records the input and returns a promise that stays pending
- * until the test explicitly resolves/rejects it via the returned handle —
- * lets tests control lookup-vs-tick ordering (e.g. the stale-result test).
+ * `lookupProgressive()` records the input and stays open until the test
+ * emits / resolves / rejects it via the returned handle — lets tests control
+ * lookup-vs-tick ordering (e.g. the stale-result tests).
  */
 function makeFakeLyricsLookup(): FakeLyricsLookup {
   const calls: FakeLyricsLookupCall[] = [];
   const pending = new Map<
     string,
-    { resolve: (doc: LyricsDocument | null) => void; reject: (err: unknown) => void }
+    {
+      emit: (doc: LyricsDocument | null) => Promise<void>;
+      finish: () => void;
+      fail: (err: unknown) => void;
+    }
   >();
   return {
     calls,
-    lookup(input) {
+    lookupProgressive(input, emit) {
       calls.push(input);
-      return new Promise<LyricsDocument | null>((resolve, reject) => {
-        pending.set(input.providerTrackUri ?? '', { resolve, reject });
+      return new Promise<void>((finish, fail) => {
+        pending.set(input.providerTrackUri ?? '', { emit, finish, fail });
       });
     },
+    async emit(providerTrackUri, doc) {
+      await pending.get(providerTrackUri)?.emit(doc);
+    },
     resolve(providerTrackUri, doc) {
-      pending.get(providerTrackUri)?.resolve(doc);
+      const entry = pending.get(providerTrackUri);
+      if (!entry) return;
+      void entry.emit(doc).then(entry.finish);
     },
     reject(providerTrackUri, err) {
-      pending.get(providerTrackUri)?.reject(err);
+      pending.get(providerTrackUri)?.fail(err);
     },
   };
 }
@@ -461,6 +476,98 @@ describe('NowPlayingPoller lyrics wiring', () => {
     expect(loaded).toHaveLength(1);
     expect(loaded[0]).toMatchObject({ trackUri: 'spotify:track:bbb' });
 
+    poller.stopAll();
+  });
+  it('publishes each progressive emission (line, then word upgrade) in order', async () => {
+    const fakeLyrics = makeFakeLyricsLookup();
+    const { poller, sessionId, control, publishedEvents } = await setup({
+      lyricsLookup: fakeLyrics,
+    });
+    control.setNowPlaying({
+      uri: 'spotify:track:aaa',
+      name: 'A',
+      artist: 'B',
+      albumArt: null,
+      durationMs: 200_000,
+      progressMs: 10_000,
+      isPlaying: true,
+      zoneId: 'default',
+    });
+    poller.start(sessionId);
+    await vi.advanceTimersByTimeAsync(0);
+
+    await fakeLyrics.emit('spotify:track:aaa', { ...LYRICS_DOC, id: 'line-doc' });
+    await vi.advanceTimersByTimeAsync(0);
+    await fakeLyrics.emit('spotify:track:aaa', { ...LYRICS_DOC, id: 'word-doc' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const loaded = publishedEvents.filter((e) => (e as { type: string }).type === 'lyrics.loaded');
+    expect(loaded.map((e) => (e as { lyrics: LyricsDocument }).lyrics.id)).toEqual([
+      'line-doc',
+      'word-doc',
+    ]);
+    poller.stopAll();
+  });
+
+  it('drops an upgrade that lands after the track changed', async () => {
+    const fakeLyrics = makeFakeLyricsLookup();
+    const { poller, sessionId, control, publishedEvents } = await setup({
+      intervalMs: 5000,
+      lyricsLookup: fakeLyrics,
+    });
+    control.setNowPlaying({
+      uri: 'spotify:track:aaa',
+      name: 'A',
+      artist: 'B',
+      albumArt: null,
+      durationMs: 200_000,
+      progressMs: 10_000,
+      isPlaying: true,
+      zoneId: 'default',
+    });
+    poller.start(sessionId);
+    await vi.advanceTimersByTimeAsync(0);
+    await fakeLyrics.emit('spotify:track:aaa', { ...LYRICS_DOC, id: 'aaa-line' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    control.setNowPlaying({
+      uri: 'spotify:track:bbb',
+      name: 'C',
+      artist: 'D',
+      albumArt: null,
+      durationMs: 180_000,
+      progressMs: 0,
+      isPlaying: true,
+      zoneId: 'default',
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+
+    // aaa's slow word-level upgrade arrives after the song moved on.
+    await fakeLyrics.emit('spotify:track:aaa', { ...LYRICS_DOC, id: 'aaa-word' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const loaded = publishedEvents.filter((e) => (e as { type: string }).type === 'lyrics.loaded');
+    expect(loaded.map((e) => (e as { lyrics: LyricsDocument }).lyrics.id)).toEqual(['aaa-line']);
+    poller.stopAll();
+  });
+
+  it('passes the track ISRC to the lookup when the provider reports one', async () => {
+    const fakeLyrics = makeFakeLyricsLookup();
+    const { poller, sessionId, control } = await setup({ lyricsLookup: fakeLyrics });
+    control.setNowPlaying({
+      uri: 'spotify:track:aaa',
+      name: 'A',
+      artist: 'B',
+      albumArt: null,
+      durationMs: 200_000,
+      isrc: 'GBAHT1600302',
+      progressMs: 10_000,
+      isPlaying: true,
+      zoneId: 'default',
+    });
+    poller.start(sessionId);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fakeLyrics.calls[0]).toMatchObject({ isrc: 'GBAHT1600302' });
     poller.stopAll();
   });
 });

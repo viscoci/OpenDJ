@@ -99,6 +99,11 @@ const ConfigSchema = v.object({
    * (Spotify oEmbed). On unless `TRACK_VERIFY=off`; absent means on.
    */
   trackVerify: v.optional(v.boolean()),
+  /**
+   * lrcmux lyrics aggregator (`LRCMUX_BASE_URL`), queried for per-word synced
+   * lyrics as an upgrade over the primary lyrics source. Unset disables it.
+   */
+  lrcmuxBaseUrl: v.optional(v.pipe(v.string(), v.url())),
 });
 
 export type Config = v.InferOutput<typeof ConfigSchema>;
@@ -261,6 +266,8 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     candidate['sonovaultApiKey'] = sonovaultApiKey;
   }
   candidate['trackVerify'] = env['TRACK_VERIFY']?.trim().toLowerCase() !== 'off';
+  const lrcmuxBaseUrl = env['LRCMUX_BASE_URL']?.trim();
+  if (lrcmuxBaseUrl) candidate['lrcmuxBaseUrl'] = lrcmuxBaseUrl;
   const valkey = env['VALKEY_URL'];
   if (valkey !== undefined && valkey !== '') candidate['valkeyUrl'] = valkey;
 

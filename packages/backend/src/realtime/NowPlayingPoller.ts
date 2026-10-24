@@ -55,7 +55,7 @@ import {
   type NowPlayingTrack,
   type Track,
 } from '@opendj/core';
-import type { LyricsDocument } from '@opendj/lyrics';
+import type { LyricsDocument, LyricsLookupInput } from '@opendj/lyrics';
 import type { ProviderStatus } from '@opendj/realtime';
 import { createPlaybackClockSample } from '@opendj/sync';
 import {
@@ -95,16 +95,15 @@ export interface NowPlayingPollerDeps {
   };
   /**
    * When supplied, the poller fires a cache-fronted lyrics lookup on every
-   * track change and publishes `lyrics.loaded` (null lyrics on miss/failure).
-   * Failures never affect playback or queue behavior.
+   * track change and publishes `lyrics.loaded` for each emission — first
+   * whatever is showable, then any better-synced upgrade (null lyrics on
+   * miss/failure). Failures never affect playback or queue behavior.
    */
   lyricsLookup?: {
-    lookup(input: {
-      trackName: string;
-      artistName: string;
-      durationMs?: number | null;
-      providerTrackUri?: string;
-    }): Promise<LyricsDocument | null>;
+    lookupProgressive(
+      input: LyricsLookupInput,
+      emit: (doc: LyricsDocument | null) => Promise<void>,
+    ): Promise<void>;
   };
   /**
    * Karaoke spotlight + pause integration (KaraokeService). When supplied,
@@ -452,9 +451,10 @@ export class NowPlayingPoller {
         });
       }
 
-      // Lyrics: on track change, fire a non-blocking lookup and publish the
-      // result. Guard against out-of-order completion by re-checking the
-      // room's CURRENT now-playing before publishing.
+      // Lyrics: on track change, fire a non-blocking lookup and publish each
+      // emission (initial result, then upgrades). Guard against out-of-order
+      // completion by re-checking the room's CURRENT now-playing before EVERY
+      // publish — a slow upgrade can land after the song changed.
       if (next === null) {
         // Playback fully stopped (device stop, not pause): reset so the
         // lookup re-fires when the same track resumes with the same URI.
@@ -463,20 +463,33 @@ export class NowPlayingPoller {
       if (this.deps.lyricsLookup && next && next.uri !== entry.lastLyricsUri) {
         entry.lastLyricsUri = next.uri;
         const lookupUri = next.uri;
+        const publishLyrics = async (lyrics: LyricsDocument | null): Promise<void> => {
+          const currentRoom = this.deps.roomManager.forSession(sessionId);
+          if (!currentRoom) return;
+          const current = await currentRoom.getSnapshot();
+          if (current.nowPlaying?.uri !== lookupUri) return; // stale result
+          await currentRoom.publish({ type: 'lyrics.loaded', trackUri: lookupUri, lyrics });
+        };
+        let publishedAny = false;
         void this.deps.lyricsLookup
-          .lookup({
-            trackName: next.name,
-            artistName: next.artist,
-            durationMs: next.durationMs,
-            providerTrackUri: next.uri,
-          })
-          .catch(() => null)
-          .then(async (lyrics) => {
-            const currentRoom = this.deps.roomManager.forSession(sessionId);
-            if (!currentRoom) return;
-            const current = await currentRoom.getSnapshot();
-            if (current.nowPlaying?.uri !== lookupUri) return; // stale result
-            await currentRoom.publish({ type: 'lyrics.loaded', trackUri: lookupUri, lyrics });
+          .lookupProgressive(
+            {
+              trackName: next.name,
+              artistName: next.artist,
+              durationMs: next.durationMs,
+              providerTrackUri: next.uri,
+              ...(next.isrc !== undefined && { isrc: next.isrc }),
+            },
+            async (lyrics) => {
+              publishedAny = true;
+              await publishLyrics(lyrics).catch(() => {
+                /* publish failed (room torn down) — lyrics never block playback */
+              });
+            },
+          )
+          .catch(async () => {
+            // Lookup blew up before emitting anything: end the TV's "loading" state.
+            if (!publishedAny) await publishLyrics(null);
           })
           .catch(() => {
             /* publish failed (room torn down) — lyrics never block playback */
