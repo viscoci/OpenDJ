@@ -32,6 +32,18 @@ export interface LyricsLine {
    * next line's startsAtMs.
    */
   endsAtMs?: number;
+  /**
+   * Per-word timings, when the source has them (karaoke-grade sync). Absent
+   * for line-level sources; consumers fall back to whole-line display.
+   */
+  words?: LyricsWord[];
+}
+
+/** One sung word with its own timing window (ms from track start). */
+export interface LyricsWord {
+  text: string;
+  startsAtMs: number;
+  endsAtMs: number;
 }
 
 export interface LyricsDocument {

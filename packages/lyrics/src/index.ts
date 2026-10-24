@@ -13,5 +13,7 @@ export * from './errors.js';
 export * from './lookup-key.js';
 export * from './clean-title.js';
 export * from './lrc-parser.js';
+export * from './lrc-format.js';
+export * from './quality.js';
 export * from './sync-cues.js';
 export * from './providers/index.js';
