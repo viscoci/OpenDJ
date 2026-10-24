@@ -59,6 +59,12 @@ export interface LyricsDocument {
 export interface LyricsProvider {
   readonly providerId: LyricsProviderId;
   search(input: LyricsLookupInput): Promise<LyricsDocument[]>;
+  /**
+   * Resolves `null` only on a definitive miss (the source has no lyrics for
+   * this track). Transient failures — network, timeout, 5xx, 429, unreadable
+   * response — reject with `LyricsProviderError`, so callers never cache a
+   * failed lookup as "no lyrics".
+   */
   getBestMatch(input: LyricsLookupInput): Promise<LyricsDocument | null>;
 }
 

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { LyricsProviderError } from '../../src/errors.js';
 import { LrclibAdapter } from '../../src/providers/lrclib.js';
 
 function fakeFetch(impl: (url: string, init?: RequestInit) => Response | Promise<Response>) {
@@ -66,16 +67,17 @@ describe('LrclibAdapter.getBestMatch', () => {
     expect(doc).toBeNull();
   });
 
-  it('returns null when fetch throws (never lets playback fail on lyrics)', async () => {
+  it('throws LyricsProviderError when fetch throws', async () => {
     const fetchImpl = fakeFetch(() => {
       throw new Error('network down');
     });
-    const adapter = new LrclibAdapter({ fetchImpl });
-    const doc = await adapter.getBestMatch({ trackName: 'a', artistName: 'b' });
-    expect(doc).toBeNull();
+    const adapter = new LrclibAdapter({ fetchImpl, sleep: async () => {} });
+    await expect(adapter.getBestMatch({ trackName: 'a', artistName: 'b' })).rejects.toBeInstanceOf(
+      LyricsProviderError,
+    );
   });
 
-  it('returns null when JSON parse fails', async () => {
+  it('throws LyricsProviderError when JSON parse fails', async () => {
     const fetchImpl = fakeFetch(
       () =>
         new Response('not-json', {
@@ -83,9 +85,147 @@ describe('LrclibAdapter.getBestMatch', () => {
           headers: { 'content-type': 'application/json' },
         }),
     );
-    const adapter = new LrclibAdapter({ fetchImpl });
+    const adapter = new LrclibAdapter({ fetchImpl, sleep: async () => {} });
+    await expect(adapter.getBestMatch({ trackName: 'a', artistName: 'b' })).rejects.toBeInstanceOf(
+      LyricsProviderError,
+    );
+  });
+
+  it('retries 503 honouring Retry-After (capped at 3s) then succeeds', async () => {
+    const sleeps: number[] = [];
+    let n = 0;
+    const fetchImpl = fakeFetch(() =>
+      ++n === 1
+        ? new Response('', { status: 503, headers: { 'retry-after': '10' } })
+        : jsonResponse({ id: 1, trackName: 'a', artistName: 'b', syncedLyrics: '[00:01.00]x' }),
+    );
+    const adapter = new LrclibAdapter({
+      fetchImpl,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
     const doc = await adapter.getBestMatch({ trackName: 'a', artistName: 'b' });
+    expect(doc?.isSynced).toBe(true);
+    expect(sleeps).toEqual([3000]);
+  });
+
+  it('defaults the retry wait to 1s when Retry-After is absent', async () => {
+    const sleeps: number[] = [];
+    let n = 0;
+    const fetchImpl = fakeFetch(() =>
+      ++n === 1
+        ? new Response('', { status: 429 })
+        : jsonResponse({ id: 1, trackName: 'a', artistName: 'b', plainLyrics: 'p' }),
+    );
+    const adapter = new LrclibAdapter({
+      fetchImpl,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    await adapter.getBestMatch({ trackName: 'a', artistName: 'b' });
+    expect(sleeps).toEqual([1000]);
+  });
+
+  it('throws after 2 retries of 429/503', async () => {
+    const fetchImpl = fakeFetch(() => new Response('', { status: 429 }));
+    const adapter = new LrclibAdapter({ fetchImpl, sleep: async () => {} });
+    await expect(adapter.getBestMatch({ trackName: 'a', artistName: 'b' })).rejects.toMatchObject({
+      status: 429,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
+  it('throws on other non-2xx (500) without retrying', async () => {
+    const fetchImpl = fakeFetch(() => new Response('', { status: 500 }));
+    const adapter = new LrclibAdapter({ fetchImpl, sleep: async () => {} });
+    await expect(adapter.getBestMatch({ trackName: 'a', artistName: 'b' })).rejects.toMatchObject({
+      status: 500,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('on 404 from /get, falls back to /search with cleaned title + primary artist, duration within 3s, prefers synced', async () => {
+    const urls: string[] = [];
+    const fetchImpl = fakeFetch((url) => {
+      urls.push(url);
+      if (url.includes('/get?')) return new Response('', { status: 404 });
+      return jsonResponse([
+        {
+          id: 7,
+          trackName: 'Everywhere',
+          artistName: 'Fleetwood Mac',
+          duration: 1333,
+          syncedLyrics: '[00:01.00]far',
+        },
+        {
+          id: 8,
+          trackName: 'Everywhere',
+          artistName: 'Fleetwood Mac',
+          duration: 229,
+          plainLyrics: 'plain',
+        },
+        {
+          id: 9,
+          trackName: 'Everywhere',
+          artistName: 'Fleetwood Mac',
+          duration: 225,
+          syncedLyrics: '[00:01.00]near',
+        },
+      ]);
+    });
+    const adapter = new LrclibAdapter({ fetchImpl, sleep: async () => {} });
+    const doc = await adapter.getBestMatch({
+      trackName: 'Everywhere - 2017 Remaster',
+      artistName: 'Fleetwood Mac, Someone',
+      durationMs: 227_000,
+    });
+    expect(urls).toHaveLength(2);
+    expect(new URL(urls[1]!).pathname).toBe('/api/search');
+    expect(new URL(urls[1]!).searchParams.get('track_name')).toBe('Everywhere');
+    expect(new URL(urls[1]!).searchParams.get('artist_name')).toBe('Fleetwood Mac');
+    expect(doc?.providerLyricsId).toBe(9);
+    expect(doc?.matchConfidence).toBe('medium');
+  });
+
+  it('returns null when /get 404s and /search has no candidate within 3s', async () => {
+    const fetchImpl = fakeFetch((url) =>
+      url.includes('/get?')
+        ? new Response('', { status: 404 })
+        : jsonResponse([
+            { id: 7, trackName: 'x', artistName: 'y', duration: 300, syncedLyrics: '[00:01.00]a' },
+          ]),
+    );
+    const adapter = new LrclibAdapter({ fetchImpl, sleep: async () => {} });
+    const doc = await adapter.getBestMatch({
+      trackName: 'x',
+      artistName: 'y',
+      durationMs: 200_000,
+    });
     expect(doc).toBeNull();
+  });
+
+  it('skips search candidates with no lyrics at all', async () => {
+    const fetchImpl = fakeFetch((url) =>
+      url.includes('/get?')
+        ? new Response('', { status: 404 })
+        : jsonResponse([{ id: 7, trackName: 'x', artistName: 'y', duration: 200 }]),
+    );
+    const adapter = new LrclibAdapter({ fetchImpl, sleep: async () => {} });
+    expect(
+      await adapter.getBestMatch({ trackName: 'x', artistName: 'y', durationMs: 200_000 }),
+    ).toBeNull();
+  });
+
+  it('throws when the /search fallback hits a transient error', async () => {
+    const fetchImpl = fakeFetch((url) =>
+      url.includes('/get?') ? new Response('', { status: 404 }) : new Response('', { status: 500 }),
+    );
+    const adapter = new LrclibAdapter({ fetchImpl, sleep: async () => {} });
+    await expect(adapter.getBestMatch({ trackName: 'x', artistName: 'y' })).rejects.toBeInstanceOf(
+      LyricsProviderError,
+    );
   });
 
   it('marks isSynced=false when only plainLyrics returned', async () => {
