@@ -14,11 +14,13 @@
  */
 
 import {
+  isBetterLyrics,
   lookupCacheKey,
   normalizeLookup,
   parseLrc,
   type LyricsDocument,
   type LyricsFeedbackInput,
+  type LyricsLookupInput,
   type LyricsProvider,
 } from '@opendj/lyrics';
 import type {
@@ -50,8 +52,20 @@ async function sha256Hex(value: string): Promise<string> {
 export const DEFAULT_LYRICS_NEGATIVE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface LyricsLookupServiceDeps {
-  /** Primary provider tried first (defaults to `lrclib`). */
-  provider: LyricsProvider;
+  /**
+   * Fast tier, tried in order until one answers (e.g. a local LRCLIB dump).
+   * Its result is emitted the moment it lands.
+   */
+  primary?: LyricsProvider[];
+  /**
+   * Slow, richer tier queried in parallel with `primary` (e.g. lrcmux with
+   * per-word timings). Emitted as an upgrade when strictly better synced.
+   */
+  upgrade?: LyricsProvider;
+  /** Last resort, asked only when `primary` and `upgrade` both came up empty. */
+  fallback?: LyricsProvider[];
+  /** Legacy single provider; equivalent to `fallback: [provider]`. */
+  provider?: LyricsProvider;
   cache: LyricsCacheRepository;
   feedback: LyricsFeedbackRepository;
   nowEpochMs?: () => number;
@@ -62,34 +76,98 @@ export interface LyricsLookupServiceDeps {
 export class LyricsLookupService {
   private readonly now: () => number;
   private readonly negativeTtlMs: number;
+  private readonly primary: LyricsProvider[];
+  private readonly upgrade: LyricsProvider | undefined;
+  private readonly fallback: LyricsProvider[];
 
   constructor(private readonly deps: LyricsLookupServiceDeps) {
     this.now = deps.nowEpochMs ?? Date.now;
     this.negativeTtlMs = deps.negativeTtlMs ?? DEFAULT_LYRICS_NEGATIVE_TTL_MS;
+    this.primary = deps.primary ?? [];
+    this.upgrade = deps.upgrade;
+    this.fallback = [...(deps.fallback ?? []), ...(deps.provider ? [deps.provider] : [])];
   }
 
   /**
-   * Look up lyrics for a track. Returns the cached `LyricsDocument`-ish view
-   * regardless of cache hit / miss / negative hit.
-   *
-   * On cache miss: calls the provider, persists either the matched document
-   * or a "no match" sentinel row (so the next call short-circuits), and
-   * returns the result.
+   * Single-shot lookup: runs every tier and resolves to the best document
+   * found (what `lookupProgressive` emitted last). Used by the HTTP routes.
    */
-  async lookup(input: {
-    trackName: string;
-    artistName: string;
-    albumName?: string | null;
-    durationMs?: number | null;
-    providerTrackUri?: string;
-    isrc?: string | null;
-  }): Promise<LyricsDocument | null> {
-    const normalized = normalizeLookup(input);
-    const lookupKeyHash = await sha256Hex(lookupCacheKey(normalized));
-    const cached = await this.deps.cache.findBySourceAndKey(
-      this.deps.provider.providerId,
-      lookupKeyHash,
-    );
+  async lookup(input: LyricsLookupInput): Promise<LyricsDocument | null> {
+    let last: LyricsDocument | null = null;
+    await this.lookupProgressive(input, (doc) => {
+      last = doc;
+    });
+    return last;
+  }
+
+  /**
+   * Progressive lookup for live display. `emit` fires as soon as anything is
+   * showable, then again whenever a strictly better-synced document arrives
+   * (word > line > plain). If no tier finds anything, `emit(null)` fires
+   * exactly once. Never rejects because of a provider: failures count as
+   * "nothing from that tier" and are not cached.
+   */
+  async lookupProgressive(
+    input: LyricsLookupInput,
+    emit: (doc: LyricsDocument | null) => void | Promise<void>,
+  ): Promise<void> {
+    const lookupKeyHash = await sha256Hex(lookupCacheKey(normalizeLookup(input)));
+    let shown: LyricsDocument | null = null;
+    let emitted = false;
+    // Serialize emissions so the primary and upgrade tiers can't interleave.
+    let emitChain: Promise<void> = Promise.resolve();
+    const emitIfBetter = (doc: LyricsDocument | null): Promise<void> => {
+      emitChain = emitChain.then(async () => {
+        if (!isBetterLyrics(doc, shown)) return;
+        shown = doc;
+        emitted = true;
+        await emit(doc);
+      });
+      return emitChain;
+    };
+
+    const primaryTier = async (): Promise<void> => {
+      for (const provider of this.primary) {
+        const doc = await this.fetchFrom(provider, input, lookupKeyHash);
+        if (doc) {
+          await emitIfBetter(doc);
+          return;
+        }
+      }
+    };
+    const upgradeTier = async (): Promise<void> => {
+      if (!this.upgrade) return;
+      const doc = await this.fetchFrom(this.upgrade, input, lookupKeyHash);
+      if (doc) await emitIfBetter(doc);
+    };
+    await Promise.allSettled([primaryTier(), upgradeTier()]);
+    await emitChain;
+
+    if (shown === null) {
+      for (const provider of this.fallback) {
+        const doc = await this.fetchFrom(provider, input, lookupKeyHash);
+        if (doc) {
+          await emitIfBetter(doc);
+          break;
+        }
+      }
+    }
+    await emitChain;
+    if (!emitted) await emit(null);
+  }
+
+  /**
+   * One provider, fronted by its own cache rows (`source` = provider id).
+   * Cache hit → hydrate; expired negative or miss → ask the provider and
+   * persist the answer (a "no match" sentinel row on a definitive miss). A
+   * thrown provider error resolves null and caches nothing.
+   */
+  private async fetchFrom(
+    provider: LyricsProvider,
+    input: LyricsLookupInput,
+    lookupKeyHash: string,
+  ): Promise<LyricsDocument | null> {
+    const cached = await this.deps.cache.findBySourceAndKey(provider.providerId, lookupKeyHash);
     const isNegative = (row: LyricsCacheRecord): boolean =>
       !(row.syncedLrc !== null && row.syncedLrc.length > 0) &&
       !(row.plainLyrics !== null && row.plainLyrics.length > 0);
@@ -112,7 +190,7 @@ export class LyricsLookupService {
 
     let document: LyricsDocument | null = null;
     try {
-      document = await this.deps.provider.getBestMatch({
+      document = await provider.getBestMatch({
         trackName: input.trackName,
         artistName: input.artistName,
         ...(input.albumName !== undefined && { albumName: input.albumName }),
@@ -126,7 +204,7 @@ export class LyricsLookupService {
     }
 
     const stored = await this.deps.cache.upsert({
-      source: this.deps.provider.providerId,
+      source: provider.providerId,
       ...(document?.providerLyricsId !== undefined && {
         sourceLyricsId: String(document.providerLyricsId),
       }),
