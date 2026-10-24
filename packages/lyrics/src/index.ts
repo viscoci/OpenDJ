@@ -10,6 +10,7 @@
 
 export * from './types.js';
 export * from './lookup-key.js';
+export * from './clean-title.js';
 export * from './lrc-parser.js';
 export * from './sync-cues.js';
 export * from './providers/index.js';
