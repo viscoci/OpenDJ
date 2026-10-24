@@ -9,4 +9,9 @@
 
 export * from './api/index.js';
 export * from './realtime/index.js';
-export { LyricsEngine, type LyricsEngineState, type LyricsMode } from './lyrics/LyricsEngine.js';
+export {
+  LyricsEngine,
+  type LyricsEngineState,
+  type LyricsMode,
+  type LyricsWordProgress,
+} from './lyrics/LyricsEngine.js';

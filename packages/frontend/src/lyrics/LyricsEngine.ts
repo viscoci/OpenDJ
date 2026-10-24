@@ -19,6 +19,11 @@ export interface LyricsWordProgress {
   activeWordIndex: number;
   /** 0..1 progress through the active word. */
   activeWordFraction: number;
+  /**
+   * True when computed from the source's real per-word timings; false for the
+   * char-weighted estimate over a line-level timing window.
+   */
+  timed: boolean;
 }
 
 export interface LyricsEngineState {
@@ -75,12 +80,37 @@ function computeWordProgress(
         words,
         activeWordIndex: i,
         activeWordFraction: Math.min(1, Math.max(0, fraction)),
+        timed: false,
       };
     }
     cursor = wordEnd;
   }
   // Unreachable: the final iteration always returns.
-  return { words, activeWordIndex: words.length - 1, activeWordFraction: 1 };
+  return { words, activeWordIndex: words.length - 1, activeWordFraction: 1, timed: false };
+}
+
+/**
+ * Word progress from the source's own per-word timings: the active word is
+ * the last one that has started (the first, at 0, before any has).
+ */
+function computeTimedWordProgress(
+  words: NonNullable<LyricsLine['words']>,
+  effectiveProgressMs: number,
+): LyricsWordProgress {
+  let index = 0;
+  for (let i = 0; i < words.length; i += 1) {
+    if (words[i]!.startsAtMs <= effectiveProgressMs) index = i;
+    else break;
+  }
+  const word = words[index]!;
+  const span = word.endsAtMs - word.startsAtMs;
+  const fraction = span > 0 ? (effectiveProgressMs - word.startsAtMs) / span : 1;
+  return {
+    words: words.map((w) => w.text),
+    activeWordIndex: index,
+    activeWordFraction: Math.min(1, Math.max(0, fraction)),
+    timed: true,
+  };
 }
 
 export class LyricsEngine {
@@ -195,13 +225,15 @@ export class LyricsEngine {
     const prevLines =
       activeIdx > 0 ? timed.slice(Math.max(0, activeIdx - this.prevCount), activeIdx) : [];
     const nextLines = timed.slice(activeIdx + 1, activeIdx + 1 + this.nextCount);
-    const wordProgress = activeLine
-      ? computeWordProgress(
-          activeLine,
-          activeLine.endsAtMs ?? timed[activeIdx + 1]?.startsAtMs ?? activeLine.startsAtMs + 4000,
-          effectiveProgressMs,
-        )
-      : null;
+    const wordProgress = activeLine?.words?.length
+      ? computeTimedWordProgress(activeLine.words, effectiveProgressMs)
+      : activeLine
+        ? computeWordProgress(
+            activeLine,
+            activeLine.endsAtMs ?? timed[activeIdx + 1]?.startsAtMs ?? activeLine.startsAtMs + 4000,
+            effectiveProgressMs,
+          )
+        : null;
     return {
       ...base,
       mode: this.sample.isPlaying ? 'synced' : 'paused',

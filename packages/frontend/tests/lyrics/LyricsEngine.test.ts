@@ -187,4 +187,104 @@ describe('LyricsEngine', () => {
     });
     expect(e.computeState().wordProgress).toBeNull();
   });
+  describe('real word timings', () => {
+    const WORDS = [
+      { text: 'Can', startsAtMs: 30_199, endsAtMs: 34_369 },
+      { text: 'you', startsAtMs: 34_369, endsAtMs: 34_809 },
+      { text: 'hear', startsAtMs: 34_809, endsAtMs: 34_999 },
+    ];
+    const wordDoc = (): LyricsDocument =>
+      doc({
+        source: 'lrcmux',
+        lines: [
+          { id: 'line-0', text: 'intro', startsAtMs: 0, endsAtMs: 30_000 },
+          {
+            id: 'line-1',
+            text: 'Can you hear',
+            startsAtMs: 30_000,
+            endsAtMs: 36_000,
+            words: WORDS,
+          },
+          { id: 'line-2', text: 'no words here', startsAtMs: 36_000, endsAtMs: 40_000 },
+        ],
+      });
+
+    it('drives word progress from the line words and flags it as timed', () => {
+      const e = engineAt(1_000_000);
+      e.applyEvent({ type: 'playback.clock_sampled', sample: sample(34_589) });
+      e.applyEvent({ type: 'lyrics.loaded', trackUri: 'spotify:track:aaa', lyrics: wordDoc() });
+      const wp = e.computeState().wordProgress!;
+      expect(wp.timed).toBe(true);
+      expect(wp.words).toEqual(['Can', 'you', 'hear']);
+      expect(wp.activeWordIndex).toBe(1);
+      expect(wp.activeWordFraction).toBeCloseTo(0.5, 2);
+    });
+
+    it('applies the lyrics offset to word timings', () => {
+      const e = engineAt(1_000_000);
+      e.applyEvent({ type: 'playback.clock_sampled', sample: sample(35_589) });
+      e.applyEvent({ type: 'lyrics.loaded', trackUri: 'spotify:track:aaa', lyrics: wordDoc() });
+      e.setOffsetMs(1000);
+      const wp = e.computeState().wordProgress!;
+      expect(wp.activeWordIndex).toBe(1);
+      expect(wp.activeWordFraction).toBeCloseTo(0.5, 2);
+    });
+
+    it('sits on the first word at 0 before it starts', () => {
+      const e = engineAt(1_000_000);
+      e.applyEvent({ type: 'playback.clock_sampled', sample: sample(30_050) });
+      e.applyEvent({ type: 'lyrics.loaded', trackUri: 'spotify:track:aaa', lyrics: wordDoc() });
+      const wp = e.computeState().wordProgress!;
+      expect(wp.timed).toBe(true);
+      expect(wp.activeWordIndex).toBe(0);
+      expect(wp.activeWordFraction).toBe(0);
+    });
+
+    it('falls back to the estimate (timed=false) on a line without words', () => {
+      const e = engineAt(1_000_000);
+      e.applyEvent({ type: 'playback.clock_sampled', sample: sample(37_000) });
+      e.applyEvent({ type: 'lyrics.loaded', trackUri: 'spotify:track:aaa', lyrics: wordDoc() });
+      const s = e.computeState();
+      expect(s.activeLine?.id).toBe('line-2');
+      expect(s.wordProgress?.timed).toBe(false);
+    });
+
+    it('flags char-weighted estimates as not timed', () => {
+      const e = engineAt(1_000_000);
+      e.applyEvent({ type: 'playback.clock_sampled', sample: sample(6000) });
+      e.applyEvent({ type: 'lyrics.loaded', trackUri: 'spotify:track:aaa', lyrics: doc() });
+      expect(e.computeState().wordProgress?.timed).toBe(false);
+    });
+
+    it('keeps an active line when an upgrade with different line boundaries lands mid-line', () => {
+      const e = engineAt(1_000_000);
+      e.applyEvent({ type: 'playback.clock_sampled', sample: sample(12_000) });
+      e.applyEvent({ type: 'lyrics.loaded', trackUri: 'spotify:track:aaa', lyrics: doc() });
+      expect(e.computeState().activeLine?.id).toBe('l3');
+      e.applyEvent({
+        type: 'lyrics.loaded',
+        trackUri: 'spotify:track:aaa',
+        lyrics: doc({
+          source: 'lrcmux',
+          lines: [
+            { id: 'line-0', text: 'early', startsAtMs: 0, endsAtMs: 11_000 },
+            {
+              id: 'line-1',
+              text: 'mid song',
+              startsAtMs: 11_000,
+              endsAtMs: 14_000,
+              words: [
+                { text: 'mid', startsAtMs: 11_000, endsAtMs: 12_500 },
+                { text: 'song', startsAtMs: 12_500, endsAtMs: 14_000 },
+              ],
+            },
+          ],
+        }),
+      });
+      const s = e.computeState();
+      expect(s.mode).toBe('synced');
+      expect(s.activeLine?.text).toBe('mid song');
+      expect(s.wordProgress?.timed).toBe(true);
+    });
+  });
 });
