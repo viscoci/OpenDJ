@@ -44,7 +44,7 @@ import {
 } from './email/index.js';
 import { GuestIdentityService } from './guest/GuestIdentityService.js';
 import { KaraokeService } from './karaoke/KaraokeService.js';
-import { LyricsLookupService } from './lyrics/LyricsLookupService.js';
+import { LyricsLookupService, resolveLyricsTiers } from './lyrics/LyricsLookupService.js';
 import { AppleMusicProvider } from './providers/streaming/AppleMusicProvider.js';
 import {
   defaultStreamingProviderOAuthConfigs,
@@ -413,11 +413,15 @@ export function createDeps(options: CreateDepsOptions): AppDeps {
   });
 
   const lyricsLookupService = new LyricsLookupService({
-    primary: options.lyricsPrimaryProviders ?? [],
-    ...(options.config.lrcmuxBaseUrl !== undefined && {
-      upgrade: new LrcmuxAdapter({ baseUrl: options.config.lrcmuxBaseUrl, fetchImpl }),
+    ...resolveLyricsTiers({
+      ...(options.lyricsPrimaryProviders !== undefined && {
+        primary: options.lyricsPrimaryProviders,
+      }),
+      ...(options.config.lrcmuxBaseUrl !== undefined && {
+        upgrade: new LrcmuxAdapter({ baseUrl: options.config.lrcmuxBaseUrl, fetchImpl }),
+      }),
+      lrclib: options.lyricsProvider ?? new LrclibAdapter({ fetchImpl }),
     }),
-    fallback: [options.lyricsProvider ?? new LrclibAdapter({ fetchImpl })],
     cache: repositories.lyricsCache,
     feedback: repositories.lyricsFeedback,
   });

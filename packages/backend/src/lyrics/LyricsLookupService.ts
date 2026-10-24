@@ -15,6 +15,7 @@
 
 import {
   isBetterLyrics,
+  lyricsSyncLevel,
   lookupCacheKey,
   normalizeLookup,
   parseLrc,
@@ -73,6 +74,33 @@ export interface LyricsLookupServiceDeps {
   negativeTtlMs?: number;
 }
 
+/** Per-call lookup options. */
+export interface LyricsLookupOptions {
+  /**
+   * Query the upgrade tier (default true). Public single-shot HTTP lookups pass
+   * false so anonymous callers can't fan out through an aggregator.
+   */
+  upgrade?: boolean;
+}
+
+/**
+ * Arrange providers into tiers. Without a fast local primary (e.g. a dump),
+ * online LRCLIB races the upgrade tier so something shows within a second and
+ * the upgrade replaces it; with one, LRCLIB waits as the last resort.
+ */
+export function resolveLyricsTiers(opts: {
+  primary?: LyricsProvider[];
+  upgrade?: LyricsProvider;
+  lrclib: LyricsProvider;
+}): Pick<LyricsLookupServiceDeps, 'primary' | 'upgrade' | 'fallback'> {
+  const local = opts.primary ?? [];
+  return {
+    primary: local.length > 0 ? local : [opts.lrclib],
+    ...(opts.upgrade !== undefined && { upgrade: opts.upgrade }),
+    fallback: local.length > 0 ? [opts.lrclib] : [],
+  };
+}
+
 export class LyricsLookupService {
   private readonly now: () => number;
   private readonly negativeTtlMs: number;
@@ -92,11 +120,18 @@ export class LyricsLookupService {
    * Single-shot lookup: runs every tier and resolves to the best document
    * found (what `lookupProgressive` emitted last). Used by the HTTP routes.
    */
-  async lookup(input: LyricsLookupInput): Promise<LyricsDocument | null> {
+  async lookup(
+    input: LyricsLookupInput,
+    options: LyricsLookupOptions = {},
+  ): Promise<LyricsDocument | null> {
     let last: LyricsDocument | null = null;
-    await this.lookupProgressive(input, (doc) => {
-      last = doc;
-    });
+    await this.lookupProgressive(
+      input,
+      (doc) => {
+        last = doc;
+      },
+      options,
+    );
     return last;
   }
 
@@ -110,6 +145,7 @@ export class LyricsLookupService {
   async lookupProgressive(
     input: LyricsLookupInput,
     emit: (doc: LyricsDocument | null) => void | Promise<void>,
+    options: LyricsLookupOptions = {},
   ): Promise<void> {
     const lookupKeyHash = await sha256Hex(lookupCacheKey(normalizeLookup(input)));
     let shown: LyricsDocument | null = null;
@@ -136,14 +172,16 @@ export class LyricsLookupService {
       }
     };
     const upgradeTier = async (): Promise<void> => {
-      if (!this.upgrade) return;
+      if (!this.upgrade || options.upgrade === false) return;
       const doc = await this.fetchFrom(this.upgrade, input, lookupKeyHash);
       if (doc) await emitIfBetter(doc);
     };
     await Promise.allSettled([primaryTier(), upgradeTier()]);
     await emitChain;
 
-    if (shown === null) {
+    // Plain text alone still asks the fallback: a synced answer there beats it.
+    const shownLevel = lyricsSyncLevel(shown);
+    if (shownLevel === null || shownLevel === 'none') {
       for (const provider of this.fallback) {
         const doc = await this.fetchFrom(provider, input, lookupKeyHash);
         if (doc) {

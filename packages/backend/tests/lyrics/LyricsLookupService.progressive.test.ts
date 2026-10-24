@@ -5,7 +5,7 @@ import {
   type LyricsDocument,
   type LyricsProvider,
 } from '@opendj/lyrics';
-import { LyricsLookupService } from '../../src/lyrics/LyricsLookupService.js';
+import { LyricsLookupService, resolveLyricsTiers } from '../../src/lyrics/LyricsLookupService.js';
 import {
   InMemoryLyricsCacheRepository,
   InMemoryLyricsFeedbackRepository,
@@ -218,6 +218,52 @@ describe('LyricsLookupService.lookupProgressive', () => {
   });
 });
 
+describe('LyricsLookupService.lookupProgressive — plain results', () => {
+  it('still asks the fallback when only plain text was found, and upgrades to its synced lines', async () => {
+    const primary = controlled('lrclib-dump');
+    const upgrade = controlled('lrcmux');
+    const fallback = controlled('lrclib');
+    const { service, emitted, emit } = setup({
+      primary: [primary.provider],
+      upgrade: upgrade.provider,
+      fallback: [fallback.provider],
+    });
+    const run = service.lookupProgressive(INPUT, emit);
+    primary.resolve(null);
+    upgrade.resolve({ ...lineDoc('lrcmux'), isSynced: false, lines: [], plainText: 'words' });
+    await vi.waitFor(() => expect(fallback.provider.getBestMatch).toHaveBeenCalled());
+    fallback.resolve(lineDoc('lrclib'));
+    await run;
+    expect(levels(emitted)).toEqual(['none', 'line']);
+  });
+});
+
+describe('resolveLyricsTiers', () => {
+  const lrclib = controlled('lrclib').provider;
+  const lrcmux = controlled('lrcmux').provider;
+  const dump = controlled('lrclib-dump').provider;
+
+  it('races online LRCLIB against the upgrade when no fast local provider is configured', () => {
+    expect(resolveLyricsTiers({ upgrade: lrcmux, lrclib })).toEqual({
+      primary: [lrclib],
+      upgrade: lrcmux,
+      fallback: [],
+    });
+  });
+
+  it('keeps online LRCLIB as the fallback behind a local primary', () => {
+    expect(resolveLyricsTiers({ primary: [dump], upgrade: lrcmux, lrclib })).toEqual({
+      primary: [dump],
+      upgrade: lrcmux,
+      fallback: [lrclib],
+    });
+  });
+
+  it('omits the upgrade tier when lrcmux is not configured', () => {
+    expect(resolveLyricsTiers({ lrclib })).toEqual({ primary: [lrclib], fallback: [] });
+  });
+});
+
 describe('LyricsLookupService.lookup (single-shot over the tiers)', () => {
   it('resolves to the best document across tiers', async () => {
     const primary = controlled('lrclib-dump');
@@ -227,5 +273,15 @@ describe('LyricsLookupService.lookup (single-shot over the tiers)', () => {
     primary.resolve(lineDoc('lrclib-dump'));
     upgrade.resolve(wordDoc('lrcmux'));
     expect(lyricsSyncLevel(await result)).toBe('word');
+  });
+
+  it('skips the upgrade tier when asked (public single-shot HTTP lookups)', async () => {
+    const primary = controlled('lrclib-dump');
+    const upgrade = controlled('lrcmux');
+    const { service } = setup({ primary: [primary.provider], upgrade: upgrade.provider });
+    const result = service.lookup(INPUT, { upgrade: false });
+    primary.resolve(lineDoc('lrclib-dump'));
+    expect(lyricsSyncLevel(await result)).toBe('line');
+    expect(upgrade.provider.getBestMatch).not.toHaveBeenCalled();
   });
 });

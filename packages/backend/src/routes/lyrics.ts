@@ -74,15 +74,19 @@ export function lyricsRoutes(deps: LyricsRouteDeps): Hono<{ Variables: AuthVaria
     if (!parsed.success) {
       return c.json({ error: 'invalid_query', issues: parsed.issues.map((i) => i.message) }, 400);
     }
-    const document = await deps.lyricsLookup.lookup({
-      trackName: parsed.output.trackName,
-      artistName: parsed.output.artistName,
-      ...(parsed.output.albumName !== undefined && { albumName: parsed.output.albumName }),
-      ...(parsed.output.durationMs !== undefined && { durationMs: parsed.output.durationMs }),
-      ...(parsed.output.providerTrackUri !== undefined && {
-        providerTrackUri: parsed.output.providerTrackUri,
-      }),
-    });
+    const document = await deps.lyricsLookup.lookup(
+      {
+        trackName: parsed.output.trackName,
+        artistName: parsed.output.artistName,
+        ...(parsed.output.albumName !== undefined && { albumName: parsed.output.albumName }),
+        ...(parsed.output.durationMs !== undefined && { durationMs: parsed.output.durationMs }),
+        ...(parsed.output.providerTrackUri !== undefined && {
+          providerTrackUri: parsed.output.providerTrackUri,
+        }),
+      },
+      // Public route: never fan out through the upgrade aggregator.
+      { upgrade: false },
+    );
     return c.json({ match: document });
   });
 
@@ -106,7 +110,11 @@ export function sessionLyricsRoutes(deps: LyricsRouteDeps): Hono<{ Variables: Au
     if (!trackName || !artistName) {
       return c.json({ error: 'missing_track_metadata' }, 400);
     }
-    const document = await deps.lyricsLookup.lookup({ trackName, artistName });
+    const document = await deps.lyricsLookup.lookup(
+      { trackName, artistName },
+      // Unauthenticated: never fan out through the upgrade aggregator.
+      { upgrade: false },
+    );
     return c.json({ match: document });
   });
 
