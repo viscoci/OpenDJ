@@ -4,7 +4,8 @@ import type { LyricsDocument, LyricsLine } from './types.js';
 /**
  * Cross-checks one source's timings against another's. Aggregated per-word
  * lyrics are often timed to a different cut of the song (a trimmed intro, a
- * single edit), so the words are right but every line is seconds off.
+ * single edit), so the words are right but every line is seconds off. Some also
+ * leave out whole verses, which shows as a blank screen while the song is sung.
  */
 
 /** Fewer matching lines than this is not enough evidence to judge. */
@@ -17,6 +18,10 @@ const MIN_AGREEMENT = 2 / 3;
 const IGNORE_OFFSET_MS = 400;
 /** Shared leading words needed to match lines that the sources split differently. */
 const MIN_PREFIX_WORDS = 3;
+/** A reference line is covered when the candidate starts a line this close to it. */
+const COVERAGE_WINDOW_MS = 5_000;
+/** Consecutive uncovered reference lines spanning this long are a missing section. */
+const MAX_MISSING_SPAN_MS = 15_000;
 
 /**
  * Line `candidate` up with `reference` (a synced document trusted for timing).
@@ -24,6 +29,7 @@ const MIN_PREFIX_WORDS = 3;
  * - Timings agree, or too few lines match to tell → `candidate` itself.
  * - Off by a steady offset → a shifted copy (lines, words and `rawLrc`).
  * - Same words but no steady offset → `null`: the timings can't be trusted.
+ * - A whole section of the reference is missing → `null`: too incomplete to show.
  */
 export function alignLyricsTiming(
   candidate: LyricsDocument,
@@ -33,8 +39,32 @@ export function alignLyricsTiming(
   if (matchedLines < MIN_MATCHED_LINES) return candidate;
   const best = densestOffset(votes);
   if (best.lines / matchedLines < MIN_AGREEMENT) return null;
-  if (Math.abs(best.offsetMs) <= IGNORE_OFFSET_MS) return candidate;
-  return shiftDocument(candidate, best.offsetMs);
+  const aligned =
+    Math.abs(best.offsetMs) <= IGNORE_OFFSET_MS
+      ? candidate
+      : shiftDocument(candidate, best.offsetMs);
+  return isMissingSection(aligned.lines, reference.lines) ? null : aligned;
+}
+
+/** Whether the candidate stays silent through a stretch where the reference has lyrics. */
+function isMissingSection(candidate: LyricsLine[], reference: LyricsLine[]): boolean {
+  const starts = sungStarts(candidate);
+  let gapStart: number | null = null;
+  for (const at of sungStarts(reference)) {
+    if (starts.some((start) => Math.abs(start - at) <= COVERAGE_WINDOW_MS)) {
+      gapStart = null;
+      continue;
+    }
+    gapStart ??= at;
+    if (at - gapStart >= MAX_MISSING_SPAN_MS) return true;
+  }
+  return false;
+}
+
+function sungStarts(lines: LyricsLine[]): number[] {
+  return lines.flatMap((line) =>
+    line.startsAtMs !== undefined && lineWords(line.text).length > 0 ? [line.startsAtMs] : [],
+  );
 }
 
 interface OffsetVote {

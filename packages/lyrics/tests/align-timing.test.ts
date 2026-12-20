@@ -91,6 +91,41 @@ describe('alignLyricsTiming', () => {
     ).toBeNull();
   });
 
+  describe('missing sections', () => {
+    const VERSE = [
+      'Cold is the morning',
+      'Long is the road',
+      'Quiet the engine',
+      'Gone is the load',
+      'Nothing to carry',
+      'Nowhere to go',
+    ];
+    const ORDERS = { opening: [...VERSE, ...TEXTS], ending: [...TEXTS, ...VERSE] };
+    /** `full` with the verse lines dropped, each remaining line keeping its own time. */
+    const without = (full: LyricsDocument, dropped: string[], shiftMs = 0): LyricsDocument => ({
+      ...full,
+      lines: full.lines
+        .filter((line) => !dropped.includes(line.text))
+        .map((line) => ({ ...line, startsAtMs: line.startsAtMs! + shiftMs })),
+    });
+
+    it.each(Object.entries(ORDERS))('rejects a document missing the %s verse', (_, texts) => {
+      const full = doc(() => 0, texts);
+      expect(alignLyricsTiming(without(full, VERSE), full)).toBeNull();
+    });
+
+    it('rejects a missing verse even when the rest needs shifting', () => {
+      const full = doc(() => 0, ORDERS.opening);
+      expect(alignLyricsTiming(without(full, VERSE, -5_600), full)).toBeNull();
+    });
+
+    it('tolerates a couple of missing lines', () => {
+      const full = doc(() => 0, ORDERS.opening);
+      const candidate = without(full, VERSE.slice(0, 2));
+      expect(alignLyricsTiming(candidate, full)).toBe(candidate);
+    });
+  });
+
   it('keeps the document when too few lines match to judge', () => {
     const candidate = doc(() => -5_600, ['uno dos tres', 'cuatro cinco seis', TEXTS[2]!], true);
     expect(alignLyricsTiming(candidate, reference)).toBe(candidate);
