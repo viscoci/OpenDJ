@@ -1,6 +1,7 @@
 import { cleanTrackTitle, primaryArtist } from '../clean-title.js';
 import { LyricsProviderError } from '../errors.js';
 import { parseLrc } from '../lrc-parser.js';
+import { lyricsOutrunTrack, untimedLyrics } from '../track-fit.js';
 import type {
   LyricsDocument,
   LyricsLookupInput,
@@ -81,43 +82,43 @@ export class LrclibAdapter implements LyricsProvider {
     const exact = await this.request<LrclibTrackResponse>(
       `${this.baseUrl}/get?${params.toString()}`,
     );
-    if (exact !== null) return lrclibRowToDocument(exact, this.providerId, 'high');
-    return this.searchFallback(input);
+    if (exact === null) return this.searchFallback(input);
+    const document = lrclibRowToDocument(exact, this.providerId, 'high');
+    if (!lyricsOutrunTrack(document, input.durationMs)) return document;
+    return (await this.searchFallback(input)) ?? untimedLyrics(document);
   }
 
   /**
-   * Second attempt after a /get miss: search by cleaned title + primary artist
-   * and accept the closest-duration candidate, preferring synced lyrics.
+   * Second attempt after a /get miss (or a /get answer timed to a longer cut):
+   * search by cleaned title + primary artist, then by keywords, which also
+   * finds uploads titled "Artist - Title (Official Video)". Plain text only
+   * settles it once both searches had a chance to find timed lyrics.
    */
   private async searchFallback(input: LyricsLookupInput): Promise<LyricsDocument | null> {
-    const params = new URLSearchParams({
-      track_name: cleanTrackTitle(input.trackName),
-      artist_name: primaryArtist(input.artistName),
-    });
-    const rows = await this.request<LrclibTrackResponse[]>(
-      `${this.baseUrl}/search?${params.toString()}`,
-    );
-    if (!Array.isArray(rows)) return null;
-    const targetSec =
-      input.durationMs != null && input.durationMs > 0 ? Math.round(input.durationMs / 1000) : null;
-    const delta = (row: LrclibTrackResponse): number =>
-      targetSec === null || row.duration == null ? 0 : Math.abs(row.duration - targetSec);
-    const candidates = rows.filter((row) => {
-      const hasLyrics =
-        Boolean(row.syncedLyrics?.trim()) ||
-        Boolean(row.plainLyrics?.trim()) ||
-        row.instrumental === true;
-      if (!hasLyrics) return false;
-      if (targetSec === null) return true;
-      return row.duration != null && delta(row) <= SEARCH_DURATION_TOLERANCE_SEC;
-    });
-    candidates.sort((a, b) => {
-      const syncedA = a.syncedLyrics?.trim() ? 0 : 1;
-      const syncedB = b.syncedLyrics?.trim() ? 0 : 1;
-      return syncedA - syncedB || delta(a) - delta(b);
-    });
-    const best = candidates[0];
-    return best ? lrclibRowToDocument(best, this.providerId, 'medium') : null;
+    const title = cleanTrackTitle(input.trackName);
+    const artist = primaryArtist(input.artistName);
+    const searches = [
+      {
+        query: new URLSearchParams({ track_name: title, artist_name: artist }),
+        accept: () => true,
+      },
+      {
+        query: new URLSearchParams({ q: `${title} ${artist}` }),
+        accept: (row: LrclibTrackResponse) => isSameSong(row, title, artist),
+      },
+    ];
+    const rows = new Map<number, LrclibTrackResponse>();
+    let best: LyricsDocument | null = null;
+    for (const { query, accept } of searches) {
+      const found = await this.request<LrclibTrackResponse[]>(
+        `${this.baseUrl}/search?${query.toString()}`,
+      );
+      if (!Array.isArray(found)) continue;
+      for (const row of found) if (accept(row)) rows.set(row.id, row);
+      best = pickBest([...rows.values()], input.durationMs, this.providerId);
+      if (best?.isSynced) return best;
+    }
+    return best;
   }
 
   /**
@@ -194,6 +195,76 @@ export class LrclibAdapter implements LyricsProvider {
       return null;
     }
   }
+}
+
+/** Guards keyword results: same title (minus an "Artist - " prefix) and the artist named somewhere. */
+function isSameSong(row: LrclibTrackResponse, title: string, artist: string): boolean {
+  const prefix = `${artist} - `.toLowerCase();
+  const rowTitle = row.trackName.toLowerCase().startsWith(prefix)
+    ? row.trackName.slice(prefix.length)
+    : row.trackName;
+  return (
+    searchKey(cleanTrackTitle(rowTitle)) === searchKey(title) &&
+    searchKey(`${row.artistName} ${row.trackName}`).includes(searchKey(artist))
+  );
+}
+
+function searchKey(text: string): string {
+  return text
+    .normalize('NFKD')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+/**
+ * Best search candidate for a track length: synced first, then the closest fit.
+ *
+ * LRCLIB entries are often copies of one set of timings filed under several
+ * lengths, so an entry's own length can't be trusted on its own. The length
+ * those timings usually appear with says which cut they were really made for.
+ * Timings that outlast the track are dropped, leaving that entry's plain text.
+ */
+function pickBest(
+  rows: LrclibTrackResponse[],
+  durationMs: number | null | undefined,
+  source: string,
+): LyricsDocument | null {
+  const targetSec = durationMs != null && durationMs > 0 ? Math.round(durationMs / 1000) : null;
+  const distance = (seconds: number | null | undefined): number =>
+    targetSec === null || seconds == null ? 0 : Math.abs(seconds - targetSec);
+  const isSynced = (row: LrclibTrackResponse): boolean => Boolean(row.syncedLyrics?.trim());
+  const timings = (row: LrclibTrackResponse): string =>
+    (row.syncedLyrics ?? '').match(/\[\d+:[\d.]+\]/g)?.join('') ?? '';
+
+  const lengthsByTimings = new Map<string, number[]>();
+  for (const row of rows) {
+    if (!isSynced(row) || row.duration == null) continue;
+    const key = timings(row);
+    lengthsByTimings.set(key, [...(lengthsByTimings.get(key) ?? []), row.duration]);
+  }
+  const usualLength = (row: LrclibTrackResponse): number | null | undefined => {
+    const lengths = [...(lengthsByTimings.get(timings(row)) ?? [])].sort((a, b) => a - b);
+    return lengths[Math.floor((lengths.length - 1) / 2)] ?? row.duration;
+  };
+
+  const candidates = rows
+    .filter((row) => {
+      if (!isSynced(row) && !row.plainLyrics?.trim() && row.instrumental !== true) return false;
+      if (targetSec === null) return true;
+      return row.duration != null && distance(row.duration) <= SEARCH_DURATION_TOLERANCE_SEC;
+    })
+    .map((row) => {
+      const document = lrclibRowToDocument(row, source, 'medium');
+      const fits = !lyricsOutrunTrack(document, durationMs);
+      return { row, document: fits ? document : untimedLyrics(document) };
+    });
+  candidates.sort(
+    (a, b) =>
+      Number(b.document.isSynced) - Number(a.document.isSynced) ||
+      distance(usualLength(a.row)) - distance(usualLength(b.row)) ||
+      distance(a.row.duration) - distance(b.row.duration),
+  );
+  return candidates[0]?.document ?? null;
 }
 
 /** Map an LRCLIB track row (API or DB dump) to a LyricsDocument. */

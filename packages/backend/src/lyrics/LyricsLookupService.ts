@@ -18,8 +18,10 @@ import {
   isBetterLyrics,
   lyricsSyncLevel,
   lookupCacheKey,
+  lyricsOutrunTrack,
   normalizeLookup,
   parseLrc,
+  untimedLyrics,
   type LyricsDocument,
   type LyricsFeedbackInput,
   type LyricsLookupInput,
@@ -141,10 +143,12 @@ export class LyricsLookupService {
    * showable, then again whenever a strictly better-synced document arrives
    * (word > line > plain). Upgrade timings are checked against the primary's:
    * a steady offset is corrected (re-emitting if the upgrade landed first) and
-   * inconsistent timings lose to the primary. The cache keeps the source's own
-   * timings, so older rows are corrected too. If no tier finds anything, `emit(null)` fires
-   * exactly once. Never rejects because of a provider: failures count as
-   * "nothing from that tier" and are not cached.
+   * inconsistent timings lose to the primary. An upgrade still running after
+   * the track has ended is held back unless the primary can correct it. The
+   * cache keeps the source's own timings, so older rows are corrected too. If
+   * no tier finds anything, `emit(null)` fires exactly once. Never rejects
+   * because of a provider: failures count as "nothing from that tier" and are
+   * not cached.
    */
   async lookupProgressive(
     input: LyricsLookupInput,
@@ -169,14 +173,19 @@ export class LyricsLookupService {
     };
     let primaryDoc: LyricsDocument | null = null;
     let upgradeDoc: LyricsDocument | null = null;
+    /** The upgrade as it may be shown: lined up with the primary, and fitting the track. */
+    const checkedUpgrade = (): LyricsDocument | null => {
+      if (upgradeDoc === null) return null;
+      const aligned = primaryDoc === null ? upgradeDoc : alignLyricsTiming(upgradeDoc, primaryDoc);
+      return aligned !== null && !lyricsOutrunTrack(aligned, input.durationMs) ? aligned : null;
+    };
     const emitPrimary = (doc: LyricsDocument): Promise<void> => {
       emitChain = emitChain.then(async () => {
         primaryDoc = doc;
-        if (upgradeDoc !== null && shown === upgradeDoc) {
-          // The upgrade won the race unchecked; now there is timing to check it against.
-          const aligned = alignLyricsTiming(upgradeDoc, doc);
-          if (aligned !== upgradeDoc) await show(aligned ?? doc);
-        }
+        // The upgrade may have won the race; now there is timing to check it against.
+        const upgrade = checkedUpgrade();
+        if (shown !== null && shown !== upgrade) await show(upgrade ?? doc);
+        else if (isBetterLyrics(upgrade, shown)) await show(upgrade);
         if (isBetterLyrics(doc, shown)) await show(doc);
       });
       return emitChain;
@@ -184,8 +193,8 @@ export class LyricsLookupService {
     const emitUpgrade = (doc: LyricsDocument): Promise<void> => {
       emitChain = emitChain.then(async () => {
         upgradeDoc = doc;
-        const aligned = primaryDoc === null ? doc : alignLyricsTiming(doc, primaryDoc);
-        if (isBetterLyrics(aligned, shown)) await show(aligned);
+        const upgrade = checkedUpgrade();
+        if (isBetterLyrics(upgrade, shown)) await show(upgrade);
       });
       return emitChain;
     };
@@ -227,12 +236,19 @@ export class LyricsLookupService {
    * Cache hit → hydrate; expired negative or miss → ask the provider and
    * persist the answer (a "no match" sentinel row on a definitive miss). A
    * thrown provider error resolves null and caches nothing.
+   *
+   * Lyrics that outlast the track are timed to another cut. Outside the upgrade
+   * tier (which is checked against the primary instead) they lose their
+   * timings, and a row cached that way is looked up again.
    */
   private async fetchFrom(
     provider: LyricsProvider,
     input: LyricsLookupInput,
     lookupKeyHash: string,
   ): Promise<LyricsDocument | null> {
+    const outrunsTrack = (doc: LyricsDocument): boolean =>
+      provider !== this.upgrade && lyricsOutrunTrack(doc, input.durationMs);
+    let outrunRow: LyricsDocument | null = null;
     const cached = await this.deps.cache.findBySourceAndKey(provider.providerId, lookupKeyHash);
     const isNegative = (row: LyricsCacheRecord): boolean =>
       !(row.syncedLrc !== null && row.syncedLrc.length > 0) &&
@@ -251,7 +267,9 @@ export class LyricsLookupService {
         // No-match sentinel row (negative cache): nothing to hydrate.
         return null;
       }
-      return cacheRowToDocument(cached);
+      const document = cacheRowToDocument(cached);
+      if (!outrunsTrack(document)) return document;
+      outrunRow = document;
     }
 
     let document: LyricsDocument | null = null;
@@ -266,8 +284,9 @@ export class LyricsLookupService {
       });
     } catch {
       // Provider failure is silent per brief — UI/realtime never block on lyrics.
-      return null;
+      return outrunRow && untimedLyrics(outrunRow);
     }
+    if (document && outrunsTrack(document)) document = untimedLyrics(document);
 
     const stored = await this.deps.cache.upsert({
       source: provider.providerId,

@@ -375,4 +375,68 @@ describe('LyricsLookupService.lookupProgressive — timing alignment', () => {
     expect(lyricsSyncLevel(hit)).toBe('word');
     expect(firstStarts([hit])).toEqual([10_000]);
   });
+
+  describe('lyrics that outlast the track', () => {
+    const SHORT = { ...INPUT, durationMs: 35_000 };
+    const late = (source: string, words: boolean) => song(source, words, () => 20_000);
+
+    it('shows a primary that outlasts the track without its timings', async () => {
+      const { primary, upgrade, service, emitted, emit } = tiers();
+      primary.resolve(late('lrclib', false));
+      upgrade.resolve(null);
+      await service.lookupProgressive(SHORT, emit);
+      expect(levels(emitted)).toEqual(['none']);
+      expect(emitted[0]?.plainText).toContain(TEXTS[0]);
+    });
+
+    it('drops an upgrade that outlasts the track when nothing can correct it', async () => {
+      const { primary, upgrade, service, emitted, emit } = tiers();
+      primary.resolve(null);
+      upgrade.resolve(late('lrcmux', true));
+      await service.lookupProgressive(SHORT, emit);
+      expect(emitted).toEqual([null]);
+    });
+
+    it('holds such an upgrade back until the primary can correct it', async () => {
+      const { primary, upgrade, service, emitted, emit } = tiers();
+      const run = service.lookupProgressive(SHORT, emit);
+      upgrade.resolve(late('lrcmux', true));
+      await vi.waitFor(() => expect(upgrade.provider.getBestMatch).toHaveBeenCalled());
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(emitted).toEqual([]);
+      primary.resolve(reference());
+      await run;
+      expect(lyricsSyncLevel(emitted.at(-1)!)).toBe('word');
+      expect(firstStarts([emitted.at(-1)!])).toEqual([10_000]);
+    });
+
+    async function withCachedOverrun(next: () => Promise<LyricsDocument | null>) {
+      const provider: LyricsProvider = {
+        providerId: 'lrclib',
+        search: vi.fn(async () => []),
+        getBestMatch: vi.fn(next),
+      };
+      const { service, cache } = setup({ primary: [provider] });
+      vi.mocked(provider.getBestMatch).mockResolvedValueOnce(reference());
+      await service.lookup(SHORT);
+      const row = [...cache.rows.values()][0]!;
+      row.syncedLrc = TEXTS.map((t, i) => `[00:${30 + i * 5}.00]${t}`).join('\n');
+      return { service, provider };
+    }
+
+    it('looks a cached row up again when its lyrics outlast the track', async () => {
+      const { service, provider } = await withCachedOverrun(async () => reference());
+      expect(firstStarts([await service.lookup(SHORT)])).toEqual([10_000]);
+      expect(provider.getBestMatch).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps the cached words when that second lookup fails', async () => {
+      const { service } = await withCachedOverrun(async () => {
+        throw new LyricsProviderError('lrclib', 'timeout');
+      });
+      const out = await service.lookup(SHORT);
+      expect(lyricsSyncLevel(out)).toBe('none');
+      expect(out?.plainText).toContain(TEXTS[0]);
+    });
+  });
 });
