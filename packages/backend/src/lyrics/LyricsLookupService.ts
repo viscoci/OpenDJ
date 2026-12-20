@@ -14,6 +14,7 @@
  */
 
 import {
+  alignLyricsTiming,
   isBetterLyrics,
   lyricsSyncLevel,
   lookupCacheKey,
@@ -138,7 +139,10 @@ export class LyricsLookupService {
   /**
    * Progressive lookup for live display. `emit` fires as soon as anything is
    * showable, then again whenever a strictly better-synced document arrives
-   * (word > line > plain). If no tier finds anything, `emit(null)` fires
+   * (word > line > plain). Upgrade timings are checked against the primary's:
+   * a steady offset is corrected (re-emitting if the upgrade landed first) and
+   * inconsistent timings lose to the primary. The cache keeps the source's own
+   * timings, so older rows are corrected too. If no tier finds anything, `emit(null)` fires
    * exactly once. Never rejects because of a provider: failures count as
    * "nothing from that tier" and are not cached.
    */
@@ -152,12 +156,36 @@ export class LyricsLookupService {
     let emitted = false;
     // Serialize emissions so the primary and upgrade tiers can't interleave.
     let emitChain: Promise<void> = Promise.resolve();
+    const show = async (doc: LyricsDocument | null): Promise<void> => {
+      shown = doc;
+      emitted = true;
+      await emit(doc);
+    };
     const emitIfBetter = (doc: LyricsDocument | null): Promise<void> => {
       emitChain = emitChain.then(async () => {
-        if (!isBetterLyrics(doc, shown)) return;
-        shown = doc;
-        emitted = true;
-        await emit(doc);
+        if (isBetterLyrics(doc, shown)) await show(doc);
+      });
+      return emitChain;
+    };
+    let primaryDoc: LyricsDocument | null = null;
+    let upgradeDoc: LyricsDocument | null = null;
+    const emitPrimary = (doc: LyricsDocument): Promise<void> => {
+      emitChain = emitChain.then(async () => {
+        primaryDoc = doc;
+        if (upgradeDoc !== null && shown === upgradeDoc) {
+          // The upgrade won the race unchecked; now there is timing to check it against.
+          const aligned = alignLyricsTiming(upgradeDoc, doc);
+          if (aligned !== upgradeDoc) await show(aligned ?? doc);
+        }
+        if (isBetterLyrics(doc, shown)) await show(doc);
+      });
+      return emitChain;
+    };
+    const emitUpgrade = (doc: LyricsDocument): Promise<void> => {
+      emitChain = emitChain.then(async () => {
+        upgradeDoc = doc;
+        const aligned = primaryDoc === null ? doc : alignLyricsTiming(doc, primaryDoc);
+        if (isBetterLyrics(aligned, shown)) await show(aligned);
       });
       return emitChain;
     };
@@ -166,7 +194,7 @@ export class LyricsLookupService {
       for (const provider of this.primary) {
         const doc = await this.fetchFrom(provider, input, lookupKeyHash);
         if (doc) {
-          await emitIfBetter(doc);
+          await emitPrimary(doc);
           return;
         }
       }
@@ -174,7 +202,7 @@ export class LyricsLookupService {
     const upgradeTier = async (): Promise<void> => {
       if (!this.upgrade || options.upgrade === false) return;
       const doc = await this.fetchFrom(this.upgrade, input, lookupKeyHash);
-      if (doc) await emitIfBetter(doc);
+      if (doc) await emitUpgrade(doc);
     };
     await Promise.allSettled([primaryTier(), upgradeTier()]);
     await emitChain;

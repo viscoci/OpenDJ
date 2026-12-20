@@ -285,3 +285,94 @@ describe('LyricsLookupService.lookup (single-shot over the tiers)', () => {
     expect(upgrade.provider.getBestMatch).not.toHaveBeenCalled();
   });
 });
+
+describe('LyricsLookupService.lookupProgressive — timing alignment', () => {
+  const TEXTS = [
+    'She walks into the diner',
+    'Nobody turns to see',
+    'Rain on the window tonight',
+    'All of the lights go low',
+    'Somebody calls her name',
+  ];
+  const song = (source: string, words: boolean, shift: (i: number) => number): LyricsDocument => ({
+    ...lineDoc(source),
+    lines: TEXTS.map((text, i) => {
+      const start = 10_000 + i * 5_000 + shift(i);
+      const timing = { startsAtMs: start, endsAtMs: start + 2_000 };
+      return { id: `line-${i}`, text, ...timing, ...(words && { words: [{ text, ...timing }] }) };
+    }),
+  });
+  const firstStarts = (docs: Array<LyricsDocument | null>) =>
+    docs.map((d) => d?.lines[0]?.startsAtMs);
+  const early = () => song('lrcmux', true, () => -5_600);
+  const erratic = () => song('lrcmux', true, (i) => i * 4_000);
+  const reference = () => song('lrclib', false, () => 0);
+
+  function tiers() {
+    const primary = controlled('lrclib');
+    const upgrade = controlled('lrcmux');
+    return {
+      primary,
+      upgrade,
+      ...setup({ primary: [primary.provider], upgrade: upgrade.provider }),
+    };
+  }
+
+  it('lines a shifted word upgrade up with the primary', async () => {
+    const { primary, upgrade, service, emitted, emit } = tiers();
+    const run = service.lookupProgressive(INPUT, emit);
+    primary.resolve(reference());
+    await vi.waitFor(() => expect(emitted).toHaveLength(1));
+    upgrade.resolve(early());
+    await run;
+    expect(levels(emitted)).toEqual(['line', 'word']);
+    expect(firstStarts(emitted)).toEqual([10_000, 10_000]);
+  });
+
+  it('re-emits an early word upgrade corrected once the primary lands', async () => {
+    const { primary, upgrade, service, emitted, emit } = tiers();
+    const run = service.lookupProgressive(INPUT, emit);
+    upgrade.resolve(early());
+    await vi.waitFor(() => expect(emitted).toHaveLength(1));
+    primary.resolve(reference());
+    await run;
+    expect(levels(emitted)).toEqual(['word', 'word']);
+    expect(firstStarts(emitted)).toEqual([4_400, 10_000]);
+  });
+
+  it('stays on the primary when the upgrade timing is inconsistent', async () => {
+    const { primary, upgrade, service, emitted, emit } = tiers();
+    const run = service.lookupProgressive(INPUT, emit);
+    primary.resolve(reference());
+    await vi.waitFor(() => expect(emitted).toHaveLength(1));
+    upgrade.resolve(erratic());
+    await run;
+    expect(levels(emitted)).toEqual(['line']);
+  });
+
+  it('replaces an early inconsistent upgrade with the primary', async () => {
+    const { primary, upgrade, service, emitted, emit } = tiers();
+    const run = service.lookupProgressive(INPUT, emit);
+    upgrade.resolve(erratic());
+    await vi.waitFor(() => expect(emitted).toHaveLength(1));
+    primary.resolve(reference());
+    await run;
+    expect(levels(emitted)).toEqual(['word', 'line']);
+  });
+
+  it('corrects rows cached before alignment existed', async () => {
+    const { primary, upgrade, service, cache } = tiers();
+    primary.resolve(reference());
+    upgrade.resolve(early());
+    await service.lookup(INPUT);
+    const row = [...cache.rows.values()].find((r) => r.source === 'lrcmux')!;
+    expect(row.normalizedPayload?.lines[0]?.startsAtMs).toBe(4_400);
+    // Cached LRCLIB rows are re-parsed from LRC, so give the row the full text.
+    const ref = [...cache.rows.values()].find((r) => r.source === 'lrclib')!;
+    ref.syncedLrc = TEXTS.map((t, i) => `[00:${10 + i * 5}.00]${t}`).join('\n');
+    const hit = await service.lookup(INPUT);
+    expect(upgrade.provider.getBestMatch).toHaveBeenCalledTimes(1);
+    expect(lyricsSyncLevel(hit)).toBe('word');
+    expect(firstStarts([hit])).toEqual([10_000]);
+  });
+});
