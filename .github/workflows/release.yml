@@ -27,8 +27,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
-          registry-url: https://registry.npmjs.org
+          # No registry-url: it writes an auth token line to .npmrc, which stops
+          # npm from using trusted publishing. No cache in release builds.
+
+      # Trusted publishing needs npm 11.5.1+; Node 22 bundles npm 10.
+      - name: Install npm with trusted publishing support
+        run: npm install -g npm@11.21.3
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -54,7 +58,5 @@ jobs:
           # bot's version commit (DCO sign-off is guarded at the PR level instead)
           LEFTHOOK: '0'
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-          # setup-node's registry-url writes a project .npmrc keyed on NODE_AUTH_TOKEN
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          # No npm token: publishing authenticates through id-token (see docs/RELEASING.md)
           NPM_CONFIG_PROVENANCE: 'true'
