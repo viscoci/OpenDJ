@@ -34,6 +34,7 @@ import type {
   GuestSlotStatus,
   KaraokeClaimRecord,
   KaraokeClaimRepository,
+  LyricsCachePayload,
   LyricsCacheRecord,
   LyricsCacheRepository,
   LyricsFeedbackRecord,
@@ -1150,6 +1151,7 @@ export class InMemoryLyricsCacheRepository implements LyricsCacheRepository {
     syncedLrc?: string | null;
     plainLyrics?: string | null;
     attribution?: string | null;
+    normalizedPayload?: LyricsCachePayload | null;
     lookupKeyHash: string;
   }): Promise<LyricsCacheRecord> {
     const key = `${input.source}:${input.lookupKeyHash}`;
@@ -1171,6 +1173,8 @@ export class InMemoryLyricsCacheRepository implements LyricsCacheRepository {
       syncedLrc: input.syncedLrc ?? existing?.syncedLrc ?? null,
       plainLyrics: input.plainLyrics ?? existing?.plainLyrics ?? null,
       attribution: input.attribution ?? existing?.attribution ?? null,
+      // Replaced, not merged: a re-fetch without word timings must drop stale ones.
+      normalizedPayload: input.normalizedPayload ?? null,
       lookupKeyHash: input.lookupKeyHash,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,

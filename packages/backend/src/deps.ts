@@ -12,7 +12,7 @@
 
 import type { Database } from '@opendj/db';
 import type { PasswordHasher } from '@opendj/auth';
-import { LrclibAdapter, type LyricsProvider } from '@opendj/lyrics';
+import { LrclibAdapter, LrcmuxAdapter, type LyricsProvider } from '@opendj/lyrics';
 import type { RealtimeRoom } from '@opendj/realtime';
 import { AbuseModerationService } from './abuse/AbuseModerationService.js';
 import { Argon2idPasswordHasher } from './auth/Argon2idPasswordHasher.js';
@@ -44,7 +44,7 @@ import {
 } from './email/index.js';
 import { GuestIdentityService } from './guest/GuestIdentityService.js';
 import { KaraokeService } from './karaoke/KaraokeService.js';
-import { LyricsLookupService } from './lyrics/LyricsLookupService.js';
+import { LyricsLookupService, resolveLyricsTiers } from './lyrics/LyricsLookupService.js';
 import { AppleMusicProvider } from './providers/streaming/AppleMusicProvider.js';
 import {
   defaultStreamingProviderOAuthConfigs,
@@ -169,8 +169,13 @@ export interface CreateDepsOptions {
   realtime?: 'in-process' | 'none';
   /** fetch impl for outbound calls (provider OAuth + Spotify). Defaults to globalThis.fetch. */
   fetchImpl?: typeof fetch;
-  /** Override the default lyrics provider (defaults to LRCLIB). */
+  /** Override the fallback lyrics provider (defaults to the online LRCLIB API). */
   lyricsProvider?: LyricsProvider;
+  /**
+   * Fast lyrics providers tried before anything else (e.g. a local LRCLIB
+   * dump). Runtime-specific, so the host app injects them.
+   */
+  lyricsPrimaryProviders?: LyricsProvider[];
   /**
    * Override the password hasher. Defaults to `Argon2idPasswordHasher` which
    * needs the optional `argon2` native dep. Workers consumers must supply a
@@ -407,9 +412,16 @@ export function createDeps(options: CreateDepsOptions): AppDeps {
     providerConnections: repositories.providerConnections,
   });
 
-  const lyricsProvider = options.lyricsProvider ?? new LrclibAdapter({ fetchImpl });
   const lyricsLookupService = new LyricsLookupService({
-    provider: lyricsProvider,
+    ...resolveLyricsTiers({
+      ...(options.lyricsPrimaryProviders !== undefined && {
+        primary: options.lyricsPrimaryProviders,
+      }),
+      ...(options.config.lrcmuxBaseUrl !== undefined && {
+        upgrade: new LrcmuxAdapter({ baseUrl: options.config.lrcmuxBaseUrl, fetchImpl }),
+      }),
+      lrclib: options.lyricsProvider ?? new LrclibAdapter({ fetchImpl }),
+    }),
     cache: repositories.lyricsCache,
     feedback: repositories.lyricsFeedback,
   });

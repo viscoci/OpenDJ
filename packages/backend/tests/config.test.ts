@@ -276,3 +276,20 @@ describe('loadConfig — search sources', () => {
     expect(loadConfig({ ...minimalEnv, TRACK_VERIFY: ' OFF ' }).trackVerify).toBe(false);
   });
 });
+
+describe('loadConfig — lyrics', () => {
+  it('reads LRCMUX_BASE_URL', () => {
+    expect(loadConfig({ ...minimalEnv, LRCMUX_BASE_URL: 'http://lrcmux:8080' }).lrcmuxBaseUrl).toBe(
+      'http://lrcmux:8080',
+    );
+  });
+
+  it('leaves lrcmux disabled when LRCMUX_BASE_URL is unset or blank', () => {
+    expect(loadConfig(minimalEnv).lrcmuxBaseUrl).toBeUndefined();
+    expect(loadConfig({ ...minimalEnv, LRCMUX_BASE_URL: '  ' }).lrcmuxBaseUrl).toBeUndefined();
+  });
+
+  it('rejects a non-URL LRCMUX_BASE_URL', () => {
+    expect(() => loadConfig({ ...minimalEnv, LRCMUX_BASE_URL: 'not a url' })).toThrow(ConfigError);
+  });
+});

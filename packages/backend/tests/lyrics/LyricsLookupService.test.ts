@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { LyricsDocument, LyricsProvider } from '@opendj/lyrics';
-import { LyricsLookupService } from '../../src/lyrics/LyricsLookupService.js';
+import {
+  DEFAULT_LYRICS_NEGATIVE_TTL_MS,
+  LyricsLookupService,
+} from '../../src/lyrics/LyricsLookupService.js';
 import {
   InMemoryLyricsCacheRepository,
   InMemoryLyricsFeedbackRepository,
@@ -52,9 +55,10 @@ describe('LyricsLookupService.lookup — cache miss', () => {
     const provider = fakeProvider({ getBestMatch: async () => SAMPLE_DOC });
     const { service, cache } = setup(provider);
     const out = await service.lookup({ trackName: 'Hello', artistName: 'World' });
-    expect(out?.id).toBe('lrclib:1');
     expect(cache.rows.size).toBe(1);
     const row = [...cache.rows.values()][0]!;
+    // Feedback references lyrics_cache rows, so a fresh match carries the row id too.
+    expect(out?.id).toBe(row.id);
     expect(row.isSynced).toBe(true);
     expect(row.syncedLrc).toBe('[00:01.00]hello');
     expect(row.lastUsedAt?.getTime()).toBe(NOW);
@@ -132,6 +136,69 @@ describe('LyricsLookupService.lookup — cache hit', () => {
     const second = await service.lookup({ trackName: 'Hello', artistName: 'World' });
     expect(first).toBeNull();
     expect(second).toBeNull();
+    expect(provider.getBestMatch).toHaveBeenCalledTimes(1);
+  });
+});
+
+const WORD_DOC: LyricsDocument = {
+  ...SAMPLE_DOC,
+  id: 'lrcmux:kugou',
+  source: 'lrcmux',
+  lines: [
+    {
+      id: 'line-0',
+      text: 'hello there',
+      startsAtMs: 1000,
+      endsAtMs: 2000,
+      words: [
+        { text: 'hello', startsAtMs: 1000, endsAtMs: 1500 },
+        { text: 'there', startsAtMs: 1500, endsAtMs: 2000 },
+      ],
+    },
+  ],
+  rawLrc: '[00:01.00]hello there',
+};
+
+describe('LyricsLookupService.lookup — word timings', () => {
+  it('persists word timings and hydrates them on a cache hit', async () => {
+    const provider = fakeProvider({ getBestMatch: async () => WORD_DOC });
+    const { service, cache } = setup(provider);
+    await service.lookup({ trackName: 'Hello', artistName: 'World' });
+    const row = [...cache.rows.values()][0]!;
+    expect(row.normalizedPayload).toEqual({ v: 1, lines: WORD_DOC.lines });
+    const hit = await service.lookup({ trackName: 'Hello', artistName: 'World' });
+    expect(provider.getBestMatch).toHaveBeenCalledTimes(1);
+    expect(hit?.lines[0]?.words).toEqual(WORD_DOC.lines[0]!.words);
+  });
+
+  it('stores no payload for line-level documents', async () => {
+    const provider = fakeProvider({ getBestMatch: async () => SAMPLE_DOC });
+    const { service, cache } = setup(provider);
+    await service.lookup({ trackName: 'Hello', artistName: 'World' });
+    expect([...cache.rows.values()][0]!.normalizedPayload).toBeNull();
+  });
+});
+
+describe('LyricsLookupService.lookup — negative-cache TTL', () => {
+  it('re-fetches a negative row older than the TTL', async () => {
+    const provider = fakeProvider({ getBestMatch: async () => null });
+    const { service, cache } = setup(provider);
+    await service.lookup({ trackName: 'Hello', artistName: 'World' });
+    const row = [...cache.rows.values()][0]!;
+    row.updatedAt = new Date(NOW - DEFAULT_LYRICS_NEGATIVE_TTL_MS - 1);
+    vi.mocked(provider.getBestMatch).mockResolvedValueOnce(SAMPLE_DOC);
+    const out = await service.lookup({ trackName: 'Hello', artistName: 'World' });
+    expect(provider.getBestMatch).toHaveBeenCalledTimes(2);
+    expect(out?.isSynced).toBe(true);
+  });
+
+  it('serves a negative row younger than the TTL without calling the provider', async () => {
+    const provider = fakeProvider({ getBestMatch: async () => null });
+    const { service, cache } = setup(provider);
+    await service.lookup({ trackName: 'Hello', artistName: 'World' });
+    const row = [...cache.rows.values()][0]!;
+    row.updatedAt = new Date(NOW - DEFAULT_LYRICS_NEGATIVE_TTL_MS + 60_000);
+    expect(await service.lookup({ trackName: 'Hello', artistName: 'World' })).toBeNull();
     expect(provider.getBestMatch).toHaveBeenCalledTimes(1);
   });
 });
