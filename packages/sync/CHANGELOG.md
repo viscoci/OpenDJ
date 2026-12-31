@@ -1,5 +1,12 @@
 # @opendj/sync
 
+## 0.1.3
+
+### Patch Changes
+
+- Updated dependencies [[`2097a1e`](https://github.com/viscoci/OpenDJ/commit/2097a1e1b864ab5fb6da3c6db6beeee166c7404a)]:
+  - @opendj/core@0.4.0
+
 ## 0.1.2
 
 ### Patch Changes
