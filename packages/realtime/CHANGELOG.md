@@ -1,5 +1,14 @@
 # @opendj/realtime
 
+## 0.4.1
+
+### Patch Changes
+
+- Updated dependencies [[`2097a1e`](https://github.com/viscoci/OpenDJ/commit/2097a1e1b864ab5fb6da3c6db6beeee166c7404a), [`bdaefea`](https://github.com/viscoci/OpenDJ/commit/bdaefea703744a8ff342a1b6e9f9ecd1c05e8911), [`e75c828`](https://github.com/viscoci/OpenDJ/commit/e75c828686c497a1fcfb14bc2689e697197e043c), [`f3832e9`](https://github.com/viscoci/OpenDJ/commit/f3832e9a2f33394d96448d5ac3cc8e006fe6121c)]:
+  - @opendj/core@0.4.0
+  - @opendj/lyrics@0.2.0
+  - @opendj/sync@0.1.3
+
 ## 0.4.0
 
 ### Minor Changes

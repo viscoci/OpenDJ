@@ -1,5 +1,30 @@
 # @opendj/lyrics
 
+## 0.2.0
+
+### Minor Changes
+
+- [#35](https://github.com/viscoci/OpenDJ/pull/35) [`bdaefea`](https://github.com/viscoci/OpenDJ/commit/bdaefea703744a8ff342a1b6e9f9ecd1c05e8911) Thanks [@viscoci](https://github.com/viscoci)! - Lyrics lookups no longer go permanently blank after a transient LRCLIB failure. `LrclibAdapter.getBestMatch` retries 503/429 (honouring `Retry-After`, capped at 3s), throws `LyricsProviderError` on network/5xx/bad-JSON failures instead of returning `null`, and falls back to LRCLIB `/search` with a cleaned title (`cleanTrackTitle`) and primary artist when the exact `/get` misses. `LyricsLookupService` negative-caches only definitive misses, expires those rows after 7 days, and returns the `lyrics_cache` row id as the document id so feedback attaches on first lookups.
+
+- [#35](https://github.com/viscoci/OpenDJ/pull/35) [`e75c828`](https://github.com/viscoci/OpenDJ/commit/e75c828686c497a1fcfb14bc2689e697197e043c) Thanks [@viscoci](https://github.com/viscoci)! - Per-word synced lyrics via lrcmux, with progressive upgrade.
+  - `@opendj/lyrics`: `LrcmuxAdapter` (self-hosted or public lrcmux; `level=word`, one request per lookup, 20s timeout). `LyricsLine.words` carries per-word timings. New helpers `lyricsSyncLevel`, `isBetterLyrics`, `formatLrc`.
+  - `@opendj/backend`: `LyricsLookupService` takes `primary` / `upgrade` / `fallback` provider tiers and gains `lookupProgressive(input, emit)`: the fast tier's answer is emitted immediately and replaced when a strictly better-synced one arrives (word > line > plain); the fallback runs only when both miss. `lookup()` still returns the single best result. Word timings persist in `lyrics_cache.normalized_payload`. `NowPlayingPoller` publishes each emission as `lyrics.loaded` (stale upgrades dropped) and passes the track ISRC. New `LRCMUX_BASE_URL` config enables the lrcmux tier; `createDeps({ lyricsPrimaryProviders })` injects fast local providers.
+  - `@opendj/frontend`: `LyricsEngine` derives `wordProgress` from real word timings when present and flags it with `timed` (false for the char-weighted estimate). `LyricsWordProgress` is now exported.
+
+- [#35](https://github.com/viscoci/OpenDJ/pull/35) [`f3832e9`](https://github.com/viscoci/OpenDJ/commit/f3832e9a2f33394d96448d5ac3cc8e006fe6121c) Thanks [@viscoci](https://github.com/viscoci)! - Correct word-synced lyrics that are timed to a different cut of the song.
+  - `@opendj/lyrics`: `alignLyricsTiming(candidate, reference)` compares matching lines between two sources. A steady offset is shifted out of lines, words and `rawLrc`; timings that disagree without a steady offset, or lyrics missing a whole section (15s or more), return `null`.
+  - `@opendj/backend`: `LyricsLookupService` checks the upgrade tier against the primary tier before showing it, and re-emits a corrected document when the upgrade arrived first. Cached rows keep the source's timings and are corrected on lookup.
+
+  Lyrics still being sung after the track has ended are timed to a longer cut, so their timings are never shown.
+  - `@opendj/lyrics`: new `lyricsOutrunTrack` and `untimedLyrics`. `LrclibAdapter` replaces such a match with a version that fits the track, adds a keyword search for uploads titled "Artist - Title (Official Video)", and ranks candidates by the length their timings usually appear with, since LRCLIB often files one set of timings under several lengths. With no fitting version it returns the words without timings.
+  - `@opendj/backend`: `LyricsLookupService` looks up cached rows that outlast the track again, and holds back upgrade lyrics that do so unless the primary can correct them.
+
+### Patch Changes
+
+- Updated dependencies [[`2097a1e`](https://github.com/viscoci/OpenDJ/commit/2097a1e1b864ab5fb6da3c6db6beeee166c7404a)]:
+  - @opendj/core@0.4.0
+  - @opendj/sync@0.1.3
+
 ## 0.1.2
 
 ### Patch Changes
